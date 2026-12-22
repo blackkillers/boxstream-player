@@ -12,10 +12,10 @@ Site officiel & téléchargements : **[boxstream.stream](https://boxstream.strea
 
 | Plateforme | Technologie | Moteur vidéo | Répertoire |
 |---|---|---|---|
-| **Android TV / Google TV / Fire TV / Mobile** | Kotlin · Jetpack Compose | Media3 ExoPlayer (4K HW) + LibVLC (secours logiciel) | [`android-tv/`](android-tv/) |
-| **Windows (x64) & Linux (x86_64)** | Rust · Tauri v2 | HLS.js · MPEG-TS · WebView2 / WebKitGTK | [`desktop/`](desktop/) |
-| **macOS (Apple Silicon & Intel)** | Swift · SwiftUI | LibVLC 4K natif + VideoToolbox HW | [`macos/`](macos/) |
-| **WebPlayer (Navigateurs & Smart TV)** | HTML5 / Next.js | HLS.js · MPEG-TS · HLS natif Safari (0 % transit serveur) | [`web-player/`](web-player/) |
+| **Android TV / Google TV / Fire TV / Mobile** | Kotlin · Jetpack Compose | Media3 ExoPlayer (4K HW) + LibVLC (secours logiciel)|
+| **Windows (x64) & Linux (x86_64)** | Rust · Tauri v2 | HLS.js · MPEG-TS · WebView2 / WebKitGTK |
+| **macOS (Apple Silicon & Intel)** | Swift · SwiftUI | LibVLC 4K natif + VideoToolbox HW|
+| **WebPlayer (Navigateurs & Smart TV)** | HTML5 / Next.js | HLS.js · MPEG-TS · HLS natif Safari (0 % transit serveur)|
 
 ---
 
