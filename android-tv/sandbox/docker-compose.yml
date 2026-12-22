@@ -1,0 +1,46 @@
+services:
+  redroid-tv:
+    image: redroid/redroid:13.0.0_64only-latest
+    container_name: redroid-tv
+    hostname: redroid-tv
+    restart: unless-stopped
+    privileged: true
+    command:
+      - androidboot.redroid_width=1920
+      - androidboot.redroid_height=1080
+      - androidboot.redroid_dpi=320
+      - androidboot.redroid_fps=60
+      - androidboot.redroid_gpu_mode=guest
+    ports:
+      - "127.0.0.1:5556:5555"
+    volumes:
+      - redroid_tv_data:/data
+    networks:
+      fake_lan:
+        ipv4_address: 10.99.0.15
+
+  scrcpy-web:
+    image: shmayro/scrcpy-web:latest
+    container_name: scrcpy-web
+    hostname: scrcpy-web
+    restart: unless-stopped
+    depends_on:
+      - redroid-tv
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      fake_lan:
+        ipv4_address: 10.99.0.20
+
+networks:
+  fake_lan:
+    name: fake_lan
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.99.0.0/24
+          gateway: 10.99.0.1
+
+volumes:
+  redroid_tv_data:
+    external: true

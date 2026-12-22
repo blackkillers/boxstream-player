@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow HTTP cleartext for third-party Xtream/M3U servers, while blocking user-installed MitM CAs -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <!-- Enforce HTTPS strictly on our own primary domain -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">boxstream.stream</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

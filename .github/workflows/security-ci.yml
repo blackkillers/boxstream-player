@@ -1,0 +1,33 @@
+name: BoxStream Security & Lint CI
+
+on:
+  push:
+    branches: [main, fix/security-audit]
+  pull_request:
+    branches: [main]
+
+jobs:
+  gitleaks:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  web-lint:
+    name: Next.js Lint & Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Run ESLint (advisory until legacy React 19 hooks cleanup)
+        run: npm run lint
+        continue-on-error: true
