@@ -4,9 +4,53 @@ import VideoToolbox
 import AppKit
 import IOKit.ps
 import CryptoKit
+import Security
 
-let CURRENT_MAC_BUILD = 320
-let CURRENT_MAC_VERSION = "3.2.0"
+private enum KeychainStore {
+    static let service = "com.boxstream.mac"
+
+    static func save(password: String, account: String) {
+        guard !account.isEmpty else { return }
+        delete(account: account)
+        guard !password.isEmpty, let data = password.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func load(account: String) -> String? {
+        guard !account.isEmpty else { return nil }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func delete(account: String) {
+        guard !account.isEmpty else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+let CURRENT_MAC_BUILD = 321
+let CURRENT_MAC_VERSION = "3.2.1"
 
 // MARK: - BoxStream Adaptive Brand Palette (Crisp Pure White Light Mode + Deep OLED Dark Mode)
 private func adaptiveColor(dark: NSColor, light: NSColor) -> Color {
@@ -312,15 +356,44 @@ final class AppViewModel: ObservableObject {
     @Published var selectedTab: NavTab = .home
     @Published var focusedHomeIndex: Int = 0
     @Published var isOnBattery: Bool = false
-    @Published var searchQuery: String = ""
+    @Published var searchQuery: String = "" {
+        didSet { scheduleDebouncedSearch() }
+    }
     @Published var showSearchBar: Bool = false
     @Published var showSettingsSheet: Bool = false
+    @Published var settingsSection: Int = 0
     @Published var showProfilesSheet: Bool = false
-    @Published var sortByRecent: Bool = false
+    @Published var sortByRecent: Bool = false {
+        didSet { scheduleDebouncedSearch() }
+    }
     private var keyMonitor: Any? = nil
+    private var searchTask: Task<Void, Never>? = nil
+
+    // Pre-indexed O(1) category lookup maps & debounced search results (zero main-thread lag on Ultimate catalogs)
+    private var liveByCat: [String: [XtreamLiveStream]] = [:]
+    private var vodByCat: [String: [XtreamVodStream]] = [:]
+    private var seriesByCat: [String: [XtreamSeriesItem]] = [:]
+    private var replayByCat: [String: [XtreamLiveStream]] = [:]
+
+    @Published var searchLiveResults: [XtreamLiveStream] = []
+    @Published var searchVodResults: [XtreamVodStream] = []
+    @Published var searchSeriesResults: [XtreamSeriesItem] = []
+
+    // Replay 3-column state (Pays/Catégories -> Chaînes -> Date & Programmes)
+    @Published var replayCategories: [XtreamCategory] = []
+    @Published var selectedReplayCat: String = "ALL"
+    @Published var selectedReplayDay: String = ""
+    @Published var replayDays: [String] = []
+
+    // Full Account Capability Audit ("Compte Ultime")
+    @Published var detectedRegions: [String] = []
+    @Published var serverProtocolStr: String = "http"
+    @Published var serverPortStr: String = "80"
+    @Published var catalogTotalItems: Int = 0
+    @Published var cloudSyncStatusText: String = ""
 
     var reduceBackgroundEffects: Bool {
-        settings.powerSaveOnBattery && isOnBattery
+        (settings.powerSaveOnBattery && isOnBattery) || settings.ultimatePerfMode
     }
 
     // Categories & lists
@@ -487,23 +560,39 @@ final class AppViewModel: ObservableObject {
             self.settings = s
             self.liveFormatExt = s.defaultLiveFormat
         }
+        var needsKeychainMigrationSave = false
         if let pData = UserDefaults.standard.data(forKey: profilesKey),
-           let list = try? JSONDecoder().decode([AccountProfile].self, from: pData) {
+           var list = try? JSONDecoder().decode([AccountProfile].self, from: pData) {
+            for idx in list.indices {
+                if !list[idx].password.isEmpty {
+                    // Transparent migration from legacy plaintext UserDefaults to macOS Keychain
+                    KeychainStore.save(password: list[idx].password, account: list[idx].id)
+                    needsKeychainMigrationSave = true
+                } else if let kcPass = KeychainStore.load(account: list[idx].id) {
+                    list[idx].password = kcPass
+                }
+            }
             self.profiles = list
         }
         self.activeProfileId = UserDefaults.standard.string(forKey: activeProfileKey)
 
-        if profiles.isEmpty,
-           let data = UserDefaults.standard.data(forKey: credsKey),
-           let saved = try? JSONDecoder().decode(SavedCredentials.self, from: data) {
-            let p = AccountProfile(name: saved.username.isEmpty ? "Principal" : saved.username, kind: .xtream, serverURL: saved.serverURL, username: saved.username, password: saved.password, m3uURL: "")
-            self.profiles = [p]
-            self.activeProfileId = p.id
-            self.serverURL = saved.serverURL
-            self.username = saved.username
-            self.password = saved.password
+        if let data = UserDefaults.standard.data(forKey: credsKey) {
+            if profiles.isEmpty,
+               let saved = try? JSONDecoder().decode(SavedCredentials.self, from: data) {
+                let p = AccountProfile(name: saved.username.isEmpty ? "Principal" : saved.username, kind: .xtream, serverURL: saved.serverURL, username: saved.username, password: saved.password, m3uURL: "")
+                self.profiles = [p]
+                self.activeProfileId = p.id
+                self.serverURL = saved.serverURL
+                self.username = saved.username
+                self.password = saved.password
+                needsKeychainMigrationSave = true
+            }
+            UserDefaults.standard.removeObject(forKey: credsKey)
+        }
+        if needsKeychainMigrationSave {
             saveProfiles()
-        } else if let active = profiles.first(where: { $0.id == activeProfileId }) ?? profiles.first {
+        }
+        if let active = profiles.first(where: { $0.id == activeProfileId }) ?? profiles.first {
             self.serverURL = active.serverURL
             self.username = active.username
             self.password = active.password
@@ -905,7 +994,13 @@ final class AppViewModel: ObservableObject {
     }
 
     private func saveProfiles() {
-        if let data = try? JSONEncoder().encode(profiles) {
+        let sanitized: [AccountProfile] = profiles.map { p in
+            KeychainStore.save(password: p.password, account: p.id)
+            var copy = p
+            copy.password = "" // Never persist passwords in UserDefaults
+            return copy
+        }
+        if let data = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(data, forKey: profilesKey)
         }
         if let aid = activeProfileId { UserDefaults.standard.set(aid, forKey: activeProfileKey) }
@@ -978,6 +1073,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func deleteProfile(_ prof: AccountProfile) {
+        KeychainStore.delete(account: prof.id)
         profiles.removeAll { $0.id == prof.id }
         saveProfiles()
         if activeProfileId == prof.id, let next = profiles.first {
@@ -1052,6 +1148,8 @@ final class AppViewModel: ObservableObject {
             }
             if let si = auth.serverInfo {
                 self.serverTimezone = si.timezone ?? "UTC"
+                self.serverProtocolStr = si.serverProtocol ?? "http"
+                self.serverPortStr = si.port ?? "80"
             }
             self.isAuthenticated = true
             self.selectedTab = .home
@@ -1116,17 +1214,155 @@ final class AppViewModel: ObservableObject {
 
     private func indexFullCatalogInBackground() async {
         guard let client else { return }
-        if let fullLive = try? await client.fetchLiveStreams(categoryId: nil) {
-            self.allLiveStreams = fullLive
-            self.replayChannels = fullLive.filter { $0.tvArchive == 1 }
-            self.rebuildMenuBarMenu()
+        async let liveTask = client.fetchLiveStreams(categoryId: nil)
+        async let vodTask = client.fetchVodStreams(categoryId: nil)
+        async let serTask = client.fetchSeries(categoryId: nil)
+
+        let fullLive = (try? await liveTask) ?? []
+        let fullVod = (try? await vodTask) ?? []
+        let fullSer = (try? await serTask) ?? []
+
+        let liveCatsSnapshot = self.liveCategories
+
+        // Build O(1) category lookup dictionaries + Replay categories + Regions off the main thread
+        let built = await Task.detached(priority: .userInitiated) {
+            var lMap: [String: [XtreamLiveStream]] = [:]
+            var rList: [XtreamLiveStream] = []
+            var rMap: [String: [XtreamLiveStream]] = [:]
+            for ch in fullLive {
+                let cid = ch.categoryId ?? ""
+                lMap[cid, default: []].append(ch)
+                if ch.tvArchive == 1 {
+                    rList.append(ch)
+                    rMap[cid, default: []].append(ch)
+                }
+            }
+            var vMap: [String: [XtreamVodStream]] = [:]
+            for m in fullVod { vMap[m.categoryId ?? "", default: []].append(m) }
+            var sMap: [String: [XtreamSeriesItem]] = [:]
+            for s in fullSer { sMap[s.categoryId ?? "", default: []].append(s) }
+
+            let repCats = liveCatsSnapshot.filter { !(rMap[$0.categoryId] ?? []).isEmpty }
+
+            // Detect available countries/languages from category titles
+            let regionRules: [(String, [String])] = [
+                ("🇫🇷 France", ["fr", "france", "français"]),
+                ("🇮🇱 Israël", ["il", "israel", "hebrew", "hébreu"]),
+                ("🇬🇧 UK", ["uk", "united kingdom", "england"]),
+                ("🇺🇸 USA", ["us", "usa", "united states"]),
+                ("🇪🇸 Espagne", ["es", "spain", "españa"]),
+                ("🇮🇹 Italie", ["it", "italy", "italia"]),
+                ("🇩🇪 Allemagne", ["de", "germany", "deutsch"]),
+                ("🇵🇹 Portugal", ["pt", "portugal", "brazil", "br"]),
+                ("🌍 Arabe", ["ar", "arab", "bein", "mbc"]),
+                ("🇹🇷 Turquie", ["tr", "turkey", "türk"]),
+                ("🇧🇪 Belgique", ["be", "belgium", "belgique"]),
+                ("🇨🇭 Suisse", ["ch", "swiss", "suisse"]),
+                ("🇨🇦 Canada", ["ca", "canada", "québec", "quebec"]),
+                ("⚽ Sports", ["sport", "foot", "dazn", "canal+"])
+            ]
+            var foundRegions: [String] = []
+            let allCatNames = liveCatsSnapshot.map { $0.categoryName.lowercased() }
+            for (label, tokens) in regionRules {
+                if allCatNames.contains(where: { name in tokens.contains(where: { tok in name.contains(tok) }) }) {
+                    foundRegions.append(label)
+                }
+            }
+            return (lMap, vMap, sMap, rList, rMap, repCats, foundRegions)
+        }.value
+
+        self.allLiveStreams = fullLive
+        self.allVodStreams = fullVod
+        self.allSeriesItems = fullSer
+        self.liveByCat = built.0
+        self.vodByCat = built.1
+        self.seriesByCat = built.2
+        self.replayChannels = built.3
+        self.replayByCat = built.4
+        self.replayCategories = built.5
+        self.detectedRegions = built.6
+        self.catalogTotalItems = fullLive.count + fullVod.count + fullSer.count
+
+        // Auto-enable Ultimate Performance Mode for huge catalogs (>15,000 items) to eliminate micro-lags
+        if self.catalogTotalItems > 15_000 && !self.settings.ultimatePerfMode {
+            self.settings.ultimatePerfMode = true
+            self.saveSettings()
+            self.log("Mode Performance Ultime activé automatiquement (\(self.catalogTotalItems) médias indexés)")
         }
-        if let fullVod = try? await client.fetchVodStreams(categoryId: nil) {
-            self.allVodStreams = fullVod
+
+        if self.selectedReplayChannel == nil, let firstRep = self.replayChannels.first {
+            Task { await self.loadReplaySchedule(for: firstRep) }
         }
-        if let fullSer = try? await client.fetchSeries(categoryId: nil) {
-            self.allSeriesItems = fullSer
+        self.rebuildMenuBarMenu()
+        self.scheduleDebouncedSearch()
+    }
+
+    func scheduleDebouncedSearch() {
+        searchTask?.cancel()
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sortRecent = sortByRecent
+        if q.isEmpty {
+            searchLiveResults = []
+            searchVodResults = []
+            searchSeriesResults = []
+            return
         }
+        let lPool = allLiveStreams.isEmpty ? liveStreams : allLiveStreams
+        let vPool = allVodStreams.isEmpty ? vodStreams : allVodStreams
+        let sPool = allSeriesItems.isEmpty ? seriesItems : allSeriesItems
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled else { return }
+            let results = await Task.detached(priority: .userInitiated) {
+                let lRes = Array(lPool.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(180))
+                var vRes = Array(vPool.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(180))
+                var sRes = Array(sPool.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(180))
+                if sortRecent {
+                    vRes.sort { $0.added > $1.added }
+                    sRes.sort { $0.lastModified > $1.lastModified }
+                }
+                return (lRes, vRes, sRes)
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.searchLiveResults = results.0
+            self?.searchVodResults = results.1
+            self?.searchSeriesResults = results.2
+        }
+    }
+
+    var filteredReplayChannels: [XtreamLiveStream] {
+        let base = selectedReplayCat == "ALL" ? replayChannels : (replayByCat[selectedReplayCat] ?? [])
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return Array(base.prefix(250)) }
+        return Array(base.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(200))
+    }
+
+    var replayProgramsForSelectedDay: [XtreamEpgItem] {
+        guard !selectedReplayDay.isEmpty else { return Array(replayPrograms.prefix(80)) }
+        return replayPrograms.filter { String($0.start.prefix(10)) == selectedReplayDay }
+    }
+
+    func selectReplayCategory(_ catId: String) {
+        selectedReplayCat = catId
+        let chs = filteredReplayChannels
+        if let first = chs.first, selectedReplayChannel?.streamId != first.streamId {
+            Task { await loadReplaySchedule(for: first) }
+        }
+    }
+
+    func formatReplayDayLabel(_ dayKey: String) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+        let today = f.string(from: Date())
+        let yest = f.string(from: Date().addingTimeInterval(-86400))
+        if dayKey == today { return l10n.isFrench ? "Aujourd'hui" : "Today" }
+        if dayKey == yest { return l10n.isFrench ? "Hier" : "Yesterday" }
+        if let d = f.date(from: dayKey) {
+            let out = DateFormatter()
+            out.locale = Locale(identifier: l10n.isFrench ? "fr_FR" : "en_US")
+            out.dateFormat = "EEE d MMM"
+            return out.string(from: d).capitalized
+        }
+        return dayKey
     }
 
     func selectLiveCategory(_ catId: String) async {
@@ -1135,12 +1371,12 @@ final class AppViewModel: ObservableObject {
             Task { @MainActor in
                 self.selectedLiveCat = catId
                 if catId == "ALL" {
-                    if !self.allLiveStreams.isEmpty { self.liveStreams = Array(self.allLiveStreams.prefix(500)); return }
-                    if let client = self.client, let items = try? await client.fetchLiveStreams(categoryId: nil) { self.allLiveStreams = items; self.liveStreams = Array(items.prefix(500)) }
+                    if !self.allLiveStreams.isEmpty { self.liveStreams = Array(self.allLiveStreams.prefix(240)); return }
+                    if let client = self.client, let items = try? await client.fetchLiveStreams(categoryId: nil) { self.allLiveStreams = items; self.liveStreams = Array(items.prefix(240)) }
                     return
                 }
-                if !self.allLiveStreams.isEmpty { self.liveStreams = Array(self.allLiveStreams.filter { $0.categoryId == catId }.prefix(500)) }
-                else if let client = self.client, let items = try? await client.fetchLiveStreams(categoryId: catId) { self.liveStreams = Array(items.prefix(500)) }
+                if let cached = self.liveByCat[catId] { self.liveStreams = Array(cached.prefix(240)) }
+                else if let client = self.client, let items = try? await client.fetchLiveStreams(categoryId: catId) { self.liveStreams = Array(items.prefix(240)) }
             }
         }
     }
@@ -1151,12 +1387,12 @@ final class AppViewModel: ObservableObject {
             Task { @MainActor in
                 self.selectedVodCat = catId
                 if catId == "ALL" {
-                    if !self.allVodStreams.isEmpty { self.vodStreams = Array(self.allVodStreams.prefix(400)); return }
-                    if let client = self.client, let items = try? await client.fetchVodStreams(categoryId: nil) { self.allVodStreams = items; self.vodStreams = Array(items.prefix(400)) }
+                    if !self.allVodStreams.isEmpty { self.vodStreams = Array(self.allVodStreams.prefix(200)); return }
+                    if let client = self.client, let items = try? await client.fetchVodStreams(categoryId: nil) { self.allVodStreams = items; self.vodStreams = Array(items.prefix(200)) }
                     return
                 }
-                if !self.allVodStreams.isEmpty { self.vodStreams = Array(self.allVodStreams.filter { $0.categoryId == catId }.prefix(400)) }
-                else if let client = self.client, let items = try? await client.fetchVodStreams(categoryId: catId) { self.vodStreams = Array(items.prefix(400)) }
+                if let cached = self.vodByCat[catId] { self.vodStreams = Array(cached.prefix(200)) }
+                else if let client = self.client, let items = try? await client.fetchVodStreams(categoryId: catId) { self.vodStreams = Array(items.prefix(200)) }
             }
         }
     }
@@ -1167,12 +1403,12 @@ final class AppViewModel: ObservableObject {
             Task { @MainActor in
                 self.selectedSeriesCat = catId
                 if catId == "ALL" {
-                    if !self.allSeriesItems.isEmpty { self.seriesItems = Array(self.allSeriesItems.prefix(400)); return }
-                    if let client = self.client, let items = try? await client.fetchSeries(categoryId: nil) { self.allSeriesItems = items; self.seriesItems = Array(items.prefix(400)) }
+                    if !self.allSeriesItems.isEmpty { self.seriesItems = Array(self.allSeriesItems.prefix(200)); return }
+                    if let client = self.client, let items = try? await client.fetchSeries(categoryId: nil) { self.allSeriesItems = items; self.seriesItems = Array(items.prefix(200)) }
                     return
                 }
-                if !self.allSeriesItems.isEmpty { self.seriesItems = Array(self.allSeriesItems.filter { $0.categoryId == catId }.prefix(400)) }
-                else if let client = self.client, let items = try? await client.fetchSeries(categoryId: catId) { self.seriesItems = Array(items.prefix(400)) }
+                if let cached = self.seriesByCat[catId] { self.seriesItems = Array(cached.prefix(200)) }
+                else if let client = self.client, let items = try? await client.fetchSeries(categoryId: catId) { self.seriesItems = Array(items.prefix(200)) }
             }
         }
     }
@@ -1263,11 +1499,15 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Replay & Playback
     func loadReplaySchedule(for channel: XtreamLiveStream) async {
-        selectedReplayChannel = channel; loadingReplayPrograms = true; replayPrograms = []
+        selectedReplayChannel = channel; loadingReplayPrograms = true; replayPrograms = []; replayDays = []; selectedReplayDay = ""
         defer { loadingReplayPrograms = false }
         if let client, let items = try? await client.fetchEpgTable(streamId: channel.streamId) {
             let now = Int64(Date().timeIntervalSince1970)
-            replayPrograms = items.filter { $0.hasArchive == 1 || $0.stopTimestamp < now }.reversed()
+            let filtered = Array(items.filter { $0.hasArchive == 1 || $0.stopTimestamp < now }.reversed())
+            replayPrograms = filtered
+            let days = Array(Set(filtered.map { String($0.start.prefix(10)) }).filter { !$0.isEmpty }).sorted(by: >)
+            replayDays = days
+            selectedReplayDay = days.first ?? ""
         }
     }
 
@@ -1447,55 +1687,64 @@ struct AppleTVHomeHubView: View {
             )
 
             VStack(spacing: 0) {
-                // Top Bar
-                ZStack {
+                // Top Bar — Clean 3-column HStack so expiration pill NEVER overlaps the centered BoxStream logo
+                HStack(alignment: .center, spacing: 16) {
+                    // Left: Compact Account Status & Expiration Pill
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(isExpiringSoon ? BSColors.warningOrange : BSColors.successGreen)
+                            .frame(width: 8, height: 8)
+                        Text(vm.accountIsTrial ? t.trialBadge : t.activeSub)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(BSColors.gold)
+                            .lineLimit(1)
+                        Text("•")
+                            .foregroundStyle(BSColors.textSecondary)
+                        Text(vm.accountExpiryShortText)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(isExpiringSoon ? BSColors.warningOrange : BSColors.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.ultraThinMaterial)
+                    .background(BSColors.bgGlass)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(isExpiringSoon ? BSColors.warningOrange : BSColors.borderGlass, lineWidth: 1))
+                    .frame(maxWidth: 310, alignment: .leading)
+
+                    Spacer(minLength: 12)
+
+                    // Center: Official BoxStream Logo (always centered & protected)
                     HStack(spacing: 12) {
                         BoxStreamLogoView(size: 40)
                         BoxStreamWordmark(fontSize: 28, betaText: t.betaBadge)
                     }
-                    HStack {
-                        // Left: Account Status & Expiration Pill
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(isExpiringSoon ? BSColors.warningOrange : BSColors.successGreen)
-                                .frame(width: 8, height: 8)
-                            Text(vm.accountIsTrial ? t.trialBadge : t.activeSub)
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundStyle(BSColors.gold)
-                            Text("•")
-                                .foregroundStyle(BSColors.textSecondary)
-                            Text(vm.accountExpiryShortText)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(isExpiringSoon ? BSColors.warningOrange : .white)
+                    .layoutPriority(2)
+
+                    Spacer(minLength: 12)
+
+                    // Right: Settings & Multi-Account Profiles
+                    HStack(spacing: 12) {
+                        Button { vm.showSettingsSheet = true } label: {
+                            Image(systemName: "gearshape.fill")
+                                .font(.system(size: 16)).foregroundStyle(BSColors.textPrimary)
+                                .frame(width: 42, height: 42).background(BSColors.bgGlassStrong).clipShape(Circle())
+                                .overlay(Circle().stroke(BSColors.borderGlass, lineWidth: 1))
                         }
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.ultraThinMaterial)
-                        .background(Color.black.opacity(0.35))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(isExpiringSoon ? BSColors.warningOrange : BSColors.borderGlass, lineWidth: 1))
+                        .buttonStyle(.plain)
 
-                        Spacer()
-
-                        HStack(spacing: 12) {
-                            Button { vm.showSettingsSheet = true } label: {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.system(size: 16)).foregroundStyle(BSColors.textPrimary)
-                                    .frame(width: 42, height: 42).background(BSColors.bgGlassStrong).clipShape(Circle())
-                                    .overlay(Circle().stroke(BSColors.borderGlass, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-
-                            Button { vm.showProfilesSheet = true } label: {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .font(.system(size: 18)).foregroundStyle(BSColors.gold)
-                                    .frame(width: 42, height: 42).background(BSColors.bgGlassStrong).clipShape(Circle())
-                                    .overlay(Circle().stroke(BSColors.gold.opacity(0.55), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
+                        Button { vm.showProfilesSheet = true } label: {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.system(size: 18)).foregroundStyle(BSColors.gold)
+                                .frame(width: 42, height: 42).background(BSColors.bgGlassStrong).clipShape(Circle())
+                                .overlay(Circle().stroke(BSColors.gold.opacity(0.55), lineWidth: 1))
                         }
+                        .buttonStyle(.plain)
                     }
+                    .frame(maxWidth: 310, alignment: .trailing)
                 }
-                .padding(.horizontal, 40)
+                .padding(.horizontal, 36)
                 .padding(.top, 32)
 
                 // Optional OTA Update Banner or Server Message Banner
@@ -1976,24 +2225,17 @@ struct AppleTVBrowseView: View {
     private var isSearchingGlobally: Bool { !vm.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty }
 
     private var displayedLive: [XtreamLiveStream] {
-        let q = vm.searchQuery.trimmingCharacters(in: .whitespaces)
-        if q.isEmpty { return vm.liveStreams }
-        let pool = vm.allLiveStreams.isEmpty ? vm.liveStreams : vm.allLiveStreams
-        return Array(pool.filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(250))
+        isSearchingGlobally ? vm.searchLiveResults : vm.liveStreams
     }
 
     private var displayedVod: [XtreamVodStream] {
-        let q = vm.searchQuery.trimmingCharacters(in: .whitespaces)
-        var list = q.isEmpty ? vm.vodStreams : Array((vm.allVodStreams.isEmpty ? vm.vodStreams : vm.allVodStreams).filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(250))
-        if vm.sortByRecent { list.sort { $0.added > $1.added } }
-        return list
+        if isSearchingGlobally { return vm.searchVodResults }
+        return vm.sortByRecent ? vm.vodStreams.sorted { $0.added > $1.added } : vm.vodStreams
     }
 
     private var displayedSeries: [XtreamSeriesItem] {
-        let q = vm.searchQuery.trimmingCharacters(in: .whitespaces)
-        var list = q.isEmpty ? vm.seriesItems : Array((vm.allSeriesItems.isEmpty ? vm.seriesItems : vm.allSeriesItems).filter { $0.name.localizedCaseInsensitiveContains(q) }.prefix(250))
-        if vm.sortByRecent { list.sort { $0.lastModified > $1.lastModified } }
-        return list
+        if isSearchingGlobally { return vm.searchSeriesResults }
+        return vm.sortByRecent ? vm.seriesItems.sorted { $0.lastModified > $1.lastModified } : vm.seriesItems
     }
 
     var body: some View {
@@ -2058,50 +2300,121 @@ struct AppleTVBrowseView: View {
                     }
 
                 case .replay:
-                    HStack(spacing: 18) {
+                    // 3-Column Vertical Replay Layout (Exact Android TV v3.2.1: Pays & Catégories -> Chaînes -> Date & Programmes)
+                    HStack(spacing: 14) {
+                        // Col 1: Pays & Catégories Replay
+                        LeftCategorySidebar(
+                            title: t.isFrench ? "PAYS & CATÉGORIES" : "COUNTRIES & CATEGORIES",
+                            allLabel: "\(t.allCategories) (\(vm.replayChannels.count))",
+                            categories: vm.replayCategories,
+                            selectedId: vm.selectedReplayCat
+                        ) { catId in
+                            vm.selectReplayCategory(catId)
+                        }
+
+                        // Col 2: Chaînes Replay de la catégorie
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("REPLAY (\(vm.replayChannels.count))").font(.system(size: 10.5, weight: .bold)).tracking(1.2).foregroundStyle(BSColors.gold).padding(.horizontal, 14).padding(.top, 12)
+                            Text("\(t.isFrench ? "CHAÎNES REPLAY" : "REPLAY CHANNELS") (\(vm.filteredReplayChannels.count))")
+                                .font(.system(size: 10.5, weight: .bold)).tracking(1.2)
+                                .foregroundStyle(BSColors.gold)
+                                .padding(.horizontal, 14).padding(.top, 12)
                             ScrollView {
-                                LazyVStack(spacing: 6) {
-                                    ForEach(vm.replayChannels.prefix(300)) { ch in
+                                LazyVStack(spacing: 5) {
+                                    ForEach(vm.filteredReplayChannels) { ch in
                                         let sel = vm.selectedReplayChannel?.streamId == ch.streamId
                                         Button { Task { await vm.loadReplaySchedule(for: ch) } } label: {
-                                            HStack {
-                                                Text(ch.name).font(.system(size: 12.5, weight: sel ? .bold : .medium)).foregroundStyle(sel ? .black : .white).lineLimit(1)
+                                            HStack(spacing: 8) {
+                                                Text(ch.name)
+                                                    .font(.system(size: 12.5, weight: sel ? .bold : .medium))
+                                                    .foregroundStyle(sel ? .black : BSColors.textPrimary)
+                                                    .lineLimit(1)
                                                 Spacer()
-                                            }.padding(.horizontal, 12).padding(.vertical, 9).background(sel ? BSColors.gold : Color.clear).cornerRadius(10)
+                                            }
+                                            .padding(.horizontal, 12).padding(.vertical, 9)
+                                            .background(sel ? BSColors.gold : Color.clear)
+                                            .cornerRadius(10)
                                         }.buttonStyle(.plain)
                                     }
-                                }.padding(.horizontal, 10)
+                                }.padding(.horizontal, 8).padding(.bottom, 12)
                             }
                         }
-                        .frame(width: 260).background(.ultraThinMaterial).background(Color.black.opacity(0.42)).cornerRadius(18)
+                        .frame(width: 240)
+                        .background(.ultraThinMaterial)
+                        .background(BSColors.bgGlass)
+                        .cornerRadius(18)
                         .overlay(RoundedRectangle(cornerRadius: 18).stroke(BSColors.borderGlass, lineWidth: 1))
-                        .padding(.leading, 24).padding(.bottom, 18)
+                        .padding(.bottom, 18)
 
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 12) {
-                                if let ch = vm.selectedReplayChannel {
-                                    Text("Replay — \(ch.name)").font(.title2.bold()).foregroundStyle(BSColors.textPrimary)
-                                    if vm.loadingReplayPrograms { ProgressView().tint(BSColors.gold) }
-                                    else {
-                                        ForEach(vm.replayPrograms.prefix(80)) { prog in
-                                            Button { vm.playReplayProgram(prog, channel: ch) } label: {
-                                                HStack(spacing: 14) {
-                                                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(BSColors.gold)
-                                                    VStack(alignment: .leading, spacing: 3) {
-                                                        Text(prog.title).font(.subheadline.bold()).foregroundStyle(BSColors.textPrimary)
-                                                        Text("\(prog.start) → \(prog.end)").font(.caption).foregroundStyle(BSColors.textSecondary)
-                                                    }
-                                                    Spacer()
-                                                    Image(systemName: "play.circle.fill").font(.title3).foregroundStyle(BSColors.gold)
-                                                }.padding(14).background(BSColors.bgGlass).cornerRadius(12)
-                                            }.buttonStyle(.plain)
+                        // Col 3: Date selector + Programmes Replay
+                        VStack(alignment: .leading, spacing: 12) {
+                            if let ch = vm.selectedReplayChannel {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ch.name).font(.title3.bold()).foregroundStyle(BSColors.textPrimary)
+                                        Text(t.isFrench ? "Choisissez une date puis un programme à revoir" : "Pick a date and a program to replay")
+                                            .font(.caption).foregroundStyle(BSColors.textSecondary)
+                                    }
+                                    Spacer()
+                                }
+
+                                if !vm.replayDays.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            ForEach(vm.replayDays, id: \.self) { day in
+                                                let active = vm.selectedReplayDay == day
+                                                Button { vm.selectedReplayDay = day } label: {
+                                                    Text("📅 \(vm.formatReplayDayLabel(day))")
+                                                        .font(.system(size: 12, weight: .bold))
+                                                        .foregroundStyle(active ? .black : BSColors.textPrimary)
+                                                        .padding(.horizontal, 12).padding(.vertical, 7)
+                                                        .background(active ? BSColors.gold : BSColors.bgGlass)
+                                                        .clipShape(Capsule())
+                                                        .overlay(Capsule().stroke(active ? BSColors.gold : BSColors.borderGlass, lineWidth: 1))
+                                                }.buttonStyle(.plain)
+                                            }
                                         }
                                     }
                                 }
-                            }.padding(.trailing, 26).padding(.bottom, 24)
+
+                                if vm.loadingReplayPrograms {
+                                    Spacer()
+                                    HStack { Spacer(); ProgressView().tint(BSColors.gold); Spacer() }
+                                    Spacer()
+                                } else {
+                                    ScrollView {
+                                        LazyVGrid(columns: liveCols, spacing: 12) {
+                                            ForEach(vm.replayProgramsForSelectedDay) { prog in
+                                                Button { vm.playReplayProgram(prog, channel: ch) } label: {
+                                                    HStack(spacing: 12) {
+                                                        Image(systemName: "clock.arrow.circlepath")
+                                                            .font(.title3).foregroundStyle(BSColors.gold)
+                                                        VStack(alignment: .leading, spacing: 4) {
+                                                            Text(prog.title)
+                                                                .font(.system(size: 13, weight: .bold))
+                                                                .foregroundStyle(BSColors.textPrimary)
+                                                                .lineLimit(2)
+                                                            Text("\(prog.start.suffix(8).prefix(5)) → \(prog.end.suffix(8).prefix(5))")
+                                                                .font(.caption2.bold()).foregroundStyle(BSColors.gold)
+                                                        }
+                                                        Spacer()
+                                                        Image(systemName: "play.circle.fill").font(.title3).foregroundStyle(BSColors.gold)
+                                                    }
+                                                    .padding(14)
+                                                    .background(BSColors.bgGlass)
+                                                    .cornerRadius(14)
+                                                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(BSColors.borderGlass, lineWidth: 1))
+                                                }.buttonStyle(.plain)
+                                            }
+                                        }.padding(.bottom, 24)
+                                    }
+                                }
+                            } else {
+                                Text(t.isFrench ? "Sélectionnez une chaîne Replay." : "Select a Replay channel.")
+                                    .foregroundStyle(BSColors.textSecondary)
+                                Spacer()
+                            }
                         }
+                        .padding(.trailing, 24)
                     }
 
                 case .favorites:
@@ -2385,50 +2698,55 @@ struct MainShellView: View {
     }
 }
 
+final class SplashAnimState: ObservableObject {
+    @Published var logoScale: CGFloat = 0.80
+    @Published var logoOpacity: Double = 0.0
+    @Published var glowOpacity: Double = 0.0
+    @Published var wordmarkOpacity: Double = 0.0
+    @Published var screenOpacity: Double = 1.0
+    @Published var visible: Bool = true
+}
+
 struct BootSplashMacView: View {
+    @ObservedObject var anim: SplashAnimState
     let onFinish: () -> Void
-    @State private var logoScale: CGFloat = 0.80
-    @State private var logoOpacity: Double = 0.0
-    @State private var glowOpacity: Double = 0.0
-    @State private var wordmarkOpacity: Double = 0.0
-    @State private var screenOpacity: Double = 1.0
 
     var body: some View {
         ZStack {
             Color(red: 0.024, green: 0.027, blue: 0.039).ignoresSafeArea()
             RadialGradient(
-                colors: [BSColors.gold.opacity(0.28 * glowOpacity), Color.clear],
+                colors: [BSColors.gold.opacity(0.28 * anim.glowOpacity), Color.clear],
                 center: .center, startRadius: 10, endRadius: 260
             )
             .ignoresSafeArea()
 
             VStack(spacing: 18) {
                 BoxStreamLogoView(size: 132)
-                    .scaleEffect(logoScale)
-                    .opacity(logoOpacity)
+                    .scaleEffect(anim.logoScale)
+                    .opacity(anim.logoOpacity)
                 HStack(spacing: 0) {
                     Text("BOX").font(.system(size: 32, weight: .black, design: .rounded)).foregroundStyle(.white)
                     Text("STREAM").font(.system(size: 32, weight: .black, design: .rounded)).foregroundStyle(BSColors.gold)
                 }
                 .tracking(1)
-                .opacity(wordmarkOpacity)
+                .opacity(anim.wordmarkOpacity)
             }
         }
-        .opacity(screenOpacity)
+        .opacity(anim.screenOpacity)
         .onTapGesture { onFinish() }
         .onAppear {
             withAnimation(.spring(response: 0.58, dampingFraction: 0.72)) {
-                logoScale = 1.0
-                logoOpacity = 1.0
+                anim.logoScale = 1.0
+                anim.logoOpacity = 1.0
             }
             withAnimation(.easeOut(duration: 0.65).delay(0.35)) {
-                glowOpacity = 1.0
+                anim.glowOpacity = 1.0
             }
             withAnimation(.easeOut(duration: 0.45).delay(0.65)) {
-                wordmarkOpacity = 1.0
+                anim.wordmarkOpacity = 1.0
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.85) {
-                withAnimation(.easeOut(duration: 0.30)) { screenOpacity = 0.0 }
+                withAnimation(.easeOut(duration: 0.30)) { anim.screenOpacity = 0.0 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { onFinish() }
             }
         }
@@ -2437,15 +2755,15 @@ struct BootSplashMacView: View {
 
 struct RootView: View {
     @StateObject private var vm = AppViewModel()
-    @State private var showSplash = true
+    @StateObject private var splash = SplashAnimState()
     var body: some View {
         ZStack {
             Group {
                 if vm.isAuthenticated { MainShellView(vm: vm) }
                 else { LoginView(vm: vm) }
             }
-            if showSplash {
-                BootSplashMacView { showSplash = false }
+            if splash.visible {
+                BootSplashMacView(anim: splash) { splash.visible = false }
                     .transition(.opacity)
             }
         }

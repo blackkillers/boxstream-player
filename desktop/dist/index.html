@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
   <title>BoxStream Player v3.2.0</title>
   <link rel="icon" type="image/png" href="https://boxstream.stream/icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Sora:wght@700;800;900&display=swap" rel="stylesheet" />
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.js"></script>
+  <script src="./vendor/hls.min.js"></script>
+  <script src="./vendor/mpegts.js"></script>
   <style>
     :root {
       color-scheme: dark;
@@ -458,7 +459,7 @@
   <div id="otaBanner">
     <span id="otaText">Mise à jour disponible !</span>
     <div style="display:flex;gap:8px;">
-      <a id="otaLink" href="#" target="_blank" class="btn btn-gold" style="text-decoration:none;padding:5px 12px;">Télécharger la MAJ</a>
+      <a id="otaLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-gold" style="text-decoration:none;padding:5px 12px;">Télécharger la MAJ</a>
       <button class="btn" style="padding:5px 10px;" onclick="document.getElementById('otaBanner').style.display='none'">✕</button>
     </div>
   </div>
@@ -484,6 +485,10 @@
         <input id="inpM3u" class="inp" placeholder="Lien M3U / M3U8 complet" />
       </div>
       <input id="inpProfName" class="inp" placeholder="Nom du profil (optionnel)" />
+      <label style="display:flex;align-items:center;gap:8px;font-size:0.78rem;color:var(--text-secondary);cursor:pointer;">
+        <input id="chkNoRememberPass" type="checkbox" style="accent-color:var(--gold);" />
+        <span>Ne pas mémoriser le mot de passe sur cet appareil</span>
+      </label>
       <div id="loginError" style="color:var(--danger);font-size:0.8rem;min-height:18px;text-align:center;"></div>
       <button id="btnLogin" class="btn btn-gold" style="justify-content:center;padding:12px;" onclick="doLogin()">Se connecter</button>
       <div id="savedProfilesBox" style="display:none;">
@@ -900,8 +905,8 @@
         const raw = await invoke('fetch_text', { url: `${base}/player_api.php?${qs.toString()}` });
         return JSON.parse(raw);
       }
-      // WebPlayer uses local /player/api/proxy for JSON metadata only (0% video transit!)
-      const res = await fetch('/player/api/proxy', {
+      // WebPlayer uses local /player/api/proxy/ for JSON metadata only (0% video transit!)
+      const res = await fetch('/player/api/proxy/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hostUrl: base, username: profile.username, password: profile.password, ...(action ? { action } : {}), ...extra })
@@ -915,43 +920,163 @@
 
     async function fetchTextDirect(url) {
       if (IS_TAURI) return invoke('fetch_text', { url });
-      const res = await fetch('/player/api/m3u-fetch', {
+      const res = await fetch('/player/api/m3u-fetch/', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url })
       });
       if (!res.ok) throw new Error('Chargement M3U impossible');
       return res.text();
     }
 
-    async function computeSyncKey(profile) {
+    // WebCrypto AES-GCM credential vault (non-extractable CryptoKey in IndexedDB)
+    const HAS_SUBTLE = Boolean(window.crypto && window.crypto.subtle);
+    let _vaultKeyPromise = null;
+    function getVaultKey() {
+      if (!HAS_SUBTLE) return Promise.resolve(null);
+      if (_vaultKeyPromise) return _vaultKeyPromise;
+      _vaultKeyPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open('bs_crypto_vault_v1', 1);
+          req.onupgradeneeded = () => { req.result.createObjectStore('keys'); };
+          req.onerror = () => resolve(null);
+          req.onsuccess = async () => {
+            try {
+              const db = req.result;
+              const tx = db.transaction('keys', 'readonly');
+              const getReq = tx.objectStore('keys').get('aes');
+              getReq.onsuccess = async () => {
+                if (getReq.result) return resolve(getReq.result);
+                const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+                const wtx = db.transaction('keys', 'readwrite');
+                wtx.objectStore('keys').put(key, 'aes');
+                wtx.oncomplete = () => resolve(key);
+                wtx.onerror = () => resolve(key);
+              };
+              getReq.onerror = () => resolve(null);
+            } catch { resolve(null); }
+          };
+        } catch { resolve(null); }
+      });
+      return _vaultKeyPromise;
+    }
+
+    async function encryptSecret(plain) {
+      if (!plain) return '';
+      const key = await getVaultKey();
+      if (!key) return null;
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plain));
+      const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+      return { iv: toB64(iv), ct: toB64(ct) };
+    }
+
+    async function decryptSecret(enc) {
+      if (!enc || !enc.iv || !enc.ct) return '';
+      const key = await getVaultKey();
+      if (!key) return '';
+      try {
+        const fromB64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(enc.iv) }, key, fromB64(enc.ct));
+        return new TextDecoder().decode(plain);
+      } catch { return ''; }
+    }
+
+    async function persistProfilesSecure() {
+      const toStore = await Promise.all(profiles.map(async (p) => {
+        const copy = { ...p };
+        if (copy.noRememberPass) {
+          copy.password = '';
+          delete copy.passwordEnc;
+          return copy;
+        }
+        if (copy.password && HAS_SUBTLE) {
+          const enc = await encryptSecret(copy.password);
+          if (enc) {
+            copy.passwordEnc = enc;
+            copy.password = '';
+          }
+        }
+        return copy;
+      }));
+      localStorage.setItem(LS.PROFILES, JSON.stringify(toStore));
+    }
+
+    async function hydrateProfilesSecure() {
+      let migrated = false;
+      for (const p of profiles) {
+        if (p.passwordEnc && !p.password) {
+          p.password = await decryptSecret(p.passwordEnc);
+        } else if (p.password && !p.passwordEnc && !p.noRememberPass && HAS_SUBTLE) {
+          migrated = true;
+        }
+      }
+      if (migrated) await persistProfilesSecure();
+    }
+
+    async function computeLegacySyncKey(profile) {
       const raw = profile.kind === 'xtream'
         ? `${(profile.serverURL||'').trim().toLowerCase().replace(/\/+$/,'')}|${(profile.username||'').trim()}|${(profile.password||'').trim()}`
         : (profile.m3uURL || '').trim();
+      if (!HAS_SUBTLE) return '';
       const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
       return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function computeSyncKey(profile) {
+      if (!HAS_SUBTLE) return '';
+      const enc = new TextEncoder();
+      let host = 'm3u';
+      if (profile.kind === 'xtream') {
+        try { host = new URL((profile.serverURL || '').trim()).hostname.toLowerCase(); } catch { host = (profile.serverURL || '').trim().toLowerCase(); }
+      }
+      const secret = profile.kind === 'xtream' ? (profile.password || '').trim() : (profile.m3uURL || '').trim();
+      const msg = profile.kind === 'xtream' ? `${host}|${(profile.username || '').trim()}` : `m3u|${(profile.m3uURL || '').trim()}`;
+      const baseKey = await crypto.subtle.importKey('raw', enc.encode(secret), 'PBKDF2', false, ['deriveKey']);
+      const hmacKey = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt: enc.encode(`boxstream-sync-v2:${host}`), iterations: 100000, hash: 'SHA-256' },
+        baseKey,
+        { name: 'HMAC', hash: 'SHA-256', length: 256 },
+        false,
+        ['sign']
+      );
+      const sig = await crypto.subtle.sign('HMAC', hmacKey, enc.encode(msg));
+      return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function applyCloudSyncPayload(data) {
+      if (!data || !(data.updatedAt > 0)) return false;
+      (data.favorites || []).forEach(f => favorites.add(f));
+      (data.hiddenItems || []).forEach(h => hiddenItems.add(h));
+      localStorage.setItem(LS.FAVS, JSON.stringify([...favorites]));
+      localStorage.setItem(LS.HIDDEN, JSON.stringify([...hiddenItems]));
+      if (Array.isArray(data.watchProgress)) {
+        const byKey = new Map(watchHistory.map(w => [w.key, w]));
+        data.watchProgress.forEach(wp => {
+          const cur = byKey.get(wp.key);
+          if (!cur || (wp.updatedAt || 0) > (cur.updatedAt || 0)) byKey.set(wp.key, wp);
+        });
+        watchHistory = [...byKey.values()].sort((a,b) => (b.updatedAt||0)-(a.updatedAt||0)).slice(0, 40);
+        localStorage.setItem(LS.HISTORY, JSON.stringify(watchHistory));
+      }
+      updateHomeStats();
+      return true;
     }
 
     async function pullCloudSync() {
       if (!activeProfile) return;
       try {
         const key = await computeSyncKey(activeProfile);
-        const url = `${CLOUD_SYNC_URL}?key=${key}`;
-        const raw = IS_TAURI ? await invoke('fetch_text', { url }) : await (await fetch(url)).text();
-        const data = JSON.parse(raw);
-        if (data && data.updatedAt > 0) {
-          (data.favorites || []).forEach(f => favorites.add(f));
-          (data.hiddenItems || []).forEach(h => hiddenItems.add(h));
-          localStorage.setItem(LS.FAVS, JSON.stringify([...favorites]));
-          localStorage.setItem(LS.HIDDEN, JSON.stringify([...hiddenItems]));
-          if (Array.isArray(data.watchProgress)) {
-            const byKey = new Map(watchHistory.map(w => [w.key, w]));
-            data.watchProgress.forEach(wp => {
-              const cur = byKey.get(wp.key);
-              if (!cur || (wp.updatedAt || 0) > (cur.updatedAt || 0)) byKey.set(wp.key, wp);
-            });
-            watchHistory = [...byKey.values()].sort((a,b) => (b.updatedAt||0)-(a.updatedAt||0)).slice(0, 40);
-            localStorage.setItem(LS.HISTORY, JSON.stringify(watchHistory));
+        if (!key) return;
+        const res = await fetch(CLOUD_SYNC_URL, { headers: { 'X-Sync-Key': key } });
+        const data = await res.json();
+        if (applyCloudSyncPayload(data)) return;
+        // Transparent migration: try legacy SHA-256 key once if v2 key has no data yet
+        const legacyKey = await computeLegacySyncKey(activeProfile);
+        if (legacyKey && legacyKey !== key) {
+          const legRes = await fetch(CLOUD_SYNC_URL, { headers: { 'X-Sync-Key': legacyKey } });
+          const legData = await legRes.json();
+          if (applyCloudSyncPayload(legData)) {
+            pushCloudSync(false);
           }
-          updateHomeStats();
         }
       } catch {}
     }
@@ -962,18 +1087,18 @@
       if (manual && msgEl) msgEl.textContent = 'Synchronisation Cloud en cours...';
       try {
         const key = await computeSyncKey(activeProfile);
+        if (!key) throw new Error('Crypto indisponible');
         const payload = {
-          key,
           favorites: [...favorites],
           hiddenItems: [...hiddenItems],
           hiddenCategories: [],
           watchProgress: watchHistory.slice(0, 40)
         };
-        if (IS_TAURI) {
-          await fetch(CLOUD_SYNC_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        } else {
-          await fetch(CLOUD_SYNC_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        }
+        await fetch(CLOUD_SYNC_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Sync-Key': key },
+          body: JSON.stringify(payload)
+        });
         if (manual && msgEl) { msgEl.style.color = 'var(--success)'; msgEl.textContent = '✅ Favoris, Masqués et Reprises synchronisés sur le Cloud !'; }
       } catch {
         if (manual && msgEl) { msgEl.style.color = 'var(--danger)'; msgEl.textContent = '⚠️ Sync Cloud indisponible pour le moment.'; }
@@ -1032,11 +1157,19 @@
       const list = document.getElementById('savedProfilesList');
       if (!profiles.length) { box.style.display = 'none'; return; }
       box.style.display = 'block';
-      list.innerHTML = profiles.map(p => `<button class="btn" onclick="selectProfile('${p.id}')">${esc(p.name)}</button>`).join('');
+      list.innerHTML = profiles.map(p => `<button class="btn" onclick="selectProfile('${esc(p.id)}')">${esc(p.name)}</button>`).join('');
     }
     renderSavedProfilesLogin();
 
     function esc(s) { return String(s||'').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+    function safeUrl(u) {
+      const s = String(u || '').trim();
+      if (!s) return '';
+      try {
+        const parsed = new URL(s);
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : '';
+      } catch { return ''; }
+    }
     function flagPrefix(name) {
       const u = (name || '').toUpperCase();
       if (u.includes('FR') || u.includes('FRANCE')) return '🇫🇷 ';
@@ -1079,7 +1212,8 @@
           const password = (override?.password || document.getElementById('inpPass').value).trim();
           const name = (override?.name || document.getElementById('inpProfName').value).trim() || username;
           if (!server || !username || !password) throw new Error('Remplissez URL, utilisateur et mot de passe.');
-          const prof = { id: 'xt_' + Date.now(), name, kind: 'xtream', serverURL: server, username, password, m3uURL: '', parentalPin: '' };
+          const noRememberPass = Boolean(document.getElementById('chkNoRememberPass')?.checked);
+          const prof = { id: 'xt_' + Date.now(), name, kind: 'xtream', serverURL: server, username, password, m3uURL: '', parentalPin: '', noRememberPass };
           const data = await xtreamCall(prof);
           if (!data.user_info || String(data.user_info.auth) === '0') throw new Error('Identifiants refusés par le serveur.');
           prof.userInfo = data.user_info; prof.serverInfo = data.server_info || {};
@@ -1104,7 +1238,7 @@
 
     function saveProfilesAndEnter(prof) {
       activeProfile = prof; activeProfileId = prof.id;
-      localStorage.setItem(LS.PROFILES, JSON.stringify(profiles));
+      persistProfilesSecure();
       localStorage.setItem(LS.ACTIVE, activeProfileId);
       renderSavedProfilesLogin();
       showScreen('homeScreen');
@@ -1270,7 +1404,7 @@
         else if (curCat !== 'ALL') list = list.filter(c => String(c.category_id) === curCat);
         grid.innerHTML = `<div class="live-grid">${list.slice(0, 300).map((c, i) => `
           <div class="live-card" onclick="playLiveById('${esc(c.stream_id)}')" oncontextmenu="openCtx(event,'live:${esc(c.stream_id)}','${esc(c.name)}','Chaîne TV')">
-            <img src="${esc(c.stream_icon||'')}" loading="lazy" onerror="this.style.visibility='hidden'" />
+            <img src="${esc(safeUrl(c.stream_icon))}" loading="lazy" onerror="this.style.visibility='hidden'" />
             <div style="flex:1;min-width:0;">
               <div style="font-weight:800;font-size:0.84rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">#${i+1} ${esc(c.name)}</div>
               <div style="font-size:0.7rem;color:var(--text-secondary);margin-top:2px;">🔴 DIRECT ${favorites.has('live:'+c.stream_id)?'· ⭐':''}</div>
@@ -1283,7 +1417,7 @@
         else if (curCat !== 'ALL') list = list.filter(m => String(m.category_id) === curCat);
         grid.innerHTML = `<div class="poster-grid">${list.slice(0, 240).map(m => `
           <div class="poster-card" onclick="openMovieDetail('${esc(m.stream_id)}')" oncontextmenu="openCtx(event,'movie:${esc(m.stream_id)}','${esc(m.name)}','Film')">
-            <img src="${esc(m.stream_icon||'')}" loading="lazy" onerror="this.style.opacity='0.2'" />
+            <img src="${esc(safeUrl(m.stream_icon))}" loading="lazy" onerror="this.style.opacity='0.2'" />
             ${m.rating && m.rating !== '0' ? `<div class="poster-badge">★ ${esc(m.rating)}</div>` : ''}
             <div class="poster-name">${esc(m.name)}</div>
           </div>`).join('')}</div>`;
@@ -1293,7 +1427,7 @@
         else if (curCat !== 'ALL') list = list.filter(s => String(s.category_id) === curCat);
         grid.innerHTML = `<div class="poster-grid">${list.slice(0, 240).map(s => `
           <div class="poster-card" onclick="openSeriesDetail('${esc(s.series_id)}')" oncontextmenu="openCtx(event,'series:${esc(s.series_id)}','${esc(s.name)}','Série')">
-            <img src="${esc(s.cover||'')}" loading="lazy" onerror="this.style.opacity='0.2'" />
+            <img src="${esc(safeUrl(s.cover))}" loading="lazy" onerror="this.style.opacity='0.2'" />
             ${s.rating && s.rating !== '0' ? `<div class="poster-badge">★ ${esc(s.rating)}</div>` : ''}
             <div class="poster-name">${esc(s.name)}</div>
           </div>`).join('')}</div>`;
@@ -1396,18 +1530,18 @@
       document.getElementById('gridArea').innerHTML = `
         <div class="replay-programs-panel" style="height:100%;">
           <div style="display:flex;align-items:center;gap:10px;">
-            <img src="${esc(ch.stream_icon||'')}" style="width:34px;height:34px;object-fit:contain;border-radius:8px;background:rgba(0,0,0,0.4);padding:4px;" onerror="this.style.display='none'" />
+            <img src="${esc(safeUrl(ch.stream_icon))}" style="width:34px;height:34px;object-fit:contain;border-radius:8px;background:rgba(0,0,0,0.4);padding:4px;" onerror="this.style.display='none'" />
             <div>
               <div style="font-weight:800;font-size:1.05rem;">${esc(ch.name)}</div>
               <div style="font-size:0.74rem;color:var(--text-secondary);">Choisissez une date puis un programme à revoir</div>
             </div>
           </div>
-          <div class="date-pills">${days.map(d => `<button class="btn ${d===selectedReplayDay?'btn-gold':''}" onclick="selectedReplayDay='${d}';drawReplayProgramsPanel()">📅 ${esc(fmtDayLabel(d))}</button>`).join('')}</div>
+          <div class="date-pills">${days.map(d => `<button class="btn ${d===selectedReplayDay?'btn-gold':''}" onclick="selectedReplayDay='${esc(d)}';drawReplayProgramsPanel()">📅 ${esc(fmtDayLabel(d))}</button>`).join('')}</div>
           <div class="replay-grid">${dayItems.map((p, idx) => {
-            const localPoster = catalogPosterIndex.get(normTitle(p.title)) || replayPosterCache.get(normTitle(p.title)) || '';
+            const localPoster = safeUrl(catalogPosterIndex.get(normTitle(p.title)) || replayPosterCache.get(normTitle(p.title)) || '');
             return `<div class="replay-card" onclick="playReplayItem(${replayPrograms.indexOf(p)})">
               <div class="replay-thumb">
-                ${localPoster ? `<img class="cover" src="${esc(localPoster)}" />` : `<img class="ch-logo" src="${esc(ch.stream_icon||'')}" onerror="this.style.display='none'" />`}
+                ${localPoster ? `<img class="cover" src="${esc(localPoster)}" />` : `<img class="ch-logo" src="${esc(safeUrl(ch.stream_icon))}" onerror="this.style.display='none'" />`}
                 <div class="replay-time-pill">${esc(p.timeStr)} - ${esc(p.endStr)}</div>
               </div>
               <div style="padding:10px;">
@@ -1456,6 +1590,8 @@
         } catch { return { ch, epg: [] }; }
       }));
       const nowSec = Math.floor(Date.now() / 1000);
+      window._epgStartOver = [];
+      window._epgReminders = [];
       grid.innerHTML = `<div class="epg-list">${rows.map(({ ch, epg }) => {
         const cur = epg.find(x => nowSec >= Number(x.start_timestamp) && nowSec <= Number(x.stop_timestamp)) || epg[0];
         const nxt = epg.find(x => Number(x.start_timestamp) > nowSec) || epg[1];
@@ -1466,9 +1602,11 @@
         const canSO = String(ch.tv_archive) === '1' && cur && cur.start;
         const remId = nxt ? `${ch.stream_id}_${nxt.start_timestamp}` : '';
         const hasRem = reminders.some(r => r.id === remId);
+        const soIdx = canSO ? window._epgStartOver.push({ chId: String(ch.stream_id), prog: { title: curTitle, startSec: Number(cur.start_timestamp), endSec: Number(cur.stop_timestamp), rawStart: cur.start } }) - 1 : -1;
+        const remIdx = nxt ? window._epgReminders.push({ id: remId, chId: String(ch.stream_id), chName: ch.name, title: nxtTitle, startSec: Number(nxt.start_timestamp) }) - 1 : -1;
         return `<div class="epg-row">
           <div style="display:flex;align-items:center;gap:10px;width:210px;">
-            <img src="${esc(ch.stream_icon||'')}" style="width:38px;height:38px;object-fit:contain;border-radius:8px;background:rgba(0,0,0,0.45);padding:4px;" onerror="this.style.visibility='hidden'" />
+            <img src="${esc(safeUrl(ch.stream_icon))}" style="width:38px;height:38px;object-fit:contain;border-radius:8px;background:rgba(0,0,0,0.45);padding:4px;" onerror="this.style.visibility='hidden'" />
             <div style="font-weight:800;font-size:0.84rem;">${esc(ch.name)}</div>
           </div>
           <div style="flex:1;min-width:220px;">
@@ -1478,11 +1616,20 @@
           </div>
           <div style="display:flex;gap:8px;">
             <button class="btn btn-gold" onclick="playLiveById('${esc(ch.stream_id)}')">▶ Direct</button>
-            ${canSO ? `<button class="btn" onclick='startOverFromEpg("${esc(ch.stream_id)}", ${JSON.stringify({title:curTitle,startSec:Number(cur.start_timestamp),endSec:Number(cur.stop_timestamp),rawStart:cur.start})})'>⏮ StartOver</button>` : ''}
-            ${nxt ? `<button class="btn ${hasRem?'btn-gold':''}" onclick='toggleReminder(${JSON.stringify({id:remId,chId:String(ch.stream_id),chName:ch.name,title:nxtTitle,startSec:Number(nxt.start_timestamp)})})'>🔔 ${hasRem?'Rappel ✓':'Rappel'}</button>` : ''}
+            ${canSO ? `<button class="btn" onclick="startOverFromEpgIdx(${soIdx})">⏮ StartOver</button>` : ''}
+            ${nxt ? `<button class="btn ${hasRem?'btn-gold':''}" onclick="toggleReminderIdx(${remIdx})">🔔 ${hasRem?'Rappel ✓':'Rappel'}</button>` : ''}
           </div>
         </div>`;
       }).join('')}</div>`;
+    }
+
+    function startOverFromEpgIdx(idx) {
+      const item = window._epgStartOver?.[idx];
+      if (item) startOverFromEpg(item.chId, item.prog);
+    }
+    function toggleReminderIdx(idx) {
+      const item = window._epgReminders?.[idx];
+      if (item) toggleReminder(item);
     }
 
     function startOverFromEpg(chId, prog) {
@@ -1521,9 +1668,9 @@
         return;
       }
       let html = '';
-      if (fl.length) html += `<h3 style="margin-bottom:10px;color:var(--gold-text);">TV en Direct (${fl.length})</h3><div class="live-grid" style="margin-bottom:20px;">${fl.map(c => `<div class="live-card" onclick="playLiveById('${esc(c.stream_id)}')"><img src="${esc(c.stream_icon||'')}" onerror="this.style.visibility='hidden'"/><div style="flex:1;font-weight:800;">${esc(c.name)}</div><div class="play-dot">▶</div></div>`).join('')}</div>`;
-      if (fm.length) html += `<h3 style="margin-bottom:10px;color:var(--gold-text);">Films (${fm.length})</h3><div class="poster-grid" style="margin-bottom:20px;">${fm.map(m => `<div class="poster-card" onclick="openMovieDetail('${esc(m.stream_id)}')"><img src="${esc(m.stream_icon||'')}"/><div class="poster-name">${esc(m.name)}</div></div>`).join('')}</div>`;
-      if (fs.length) html += `<h3 style="margin-bottom:10px;color:var(--gold-text);">Séries (${fs.length})</h3><div class="poster-grid">${fs.map(s => `<div class="poster-card" onclick="openSeriesDetail('${esc(s.series_id)}')"><img src="${esc(s.cover||'')}"/><div class="poster-name">${esc(s.name)}</div></div>`).join('')}</div>`;
+      if (fl.length) html += `<h3 style="margin-bottom:10px;color:var(--gold-text);">TV en Direct (${fl.length})</h3><div class="live-grid" style="margin-bottom:20px;">${fl.map(c => `<div class="live-card" onclick="playLiveById('${esc(c.stream_id)}')"><img src="${esc(safeUrl(c.stream_icon))}" onerror="this.style.visibility='hidden'"/><div style="flex:1;font-weight:800;">${esc(c.name)}</div><div class="play-dot">▶</div></div>`).join('')}</div>`;
+      if (fm.length) html += `<h3 style="margin-bottom:10px;color:var(--gold-text);">Films (${fm.length})</h3><div class="poster-grid" style="margin-bottom:20px;">${fm.map(m => `<div class="poster-card" onclick="openMovieDetail('${esc(m.stream_id)}')"><img src="${esc(safeUrl(m.stream_icon))}"/><div class="poster-name">${esc(m.name)}</div></div>`).join('')}</div>`;
+      if (fs.length) html += `<h3 style="margin-bottom:10px;color:var(--gold-text);">Séries (${fs.length})</h3><div class="poster-grid">${fs.map(s => `<div class="poster-card" onclick="openSeriesDetail('${esc(s.series_id)}')"><img src="${esc(safeUrl(s.cover))}"/><div class="poster-name">${esc(s.name)}</div></div>`).join('')}</div>`;
       grid.innerHTML = html;
     }
 
@@ -1542,9 +1689,13 @@
       const streamUrl = `${base}/movie/${encodeURIComponent(activeProfile.username)}/${encodeURIComponent(activeProfile.password)}/${id}.${ext}`;
       const saved = watchHistory.find(w => w.key === 'movie:' + id);
       const trailer = info.youtube_trailer ? `https://www.youtube.com/watch?v=${encodeURIComponent(info.youtube_trailer)}` : `https://www.youtube.com/results?search_query=${encodeURIComponent(m.name + ' bande annonce')}`;
+      window._playActions = [
+        { url: streamUrl, title: m.name, subtitle: 'Film', isLive: false, mediaKey: 'movie:' + id, favKey: 'movie:' + id, resumeSec: saved ? Math.floor(saved.positionMs / 1000) : 0, poster: safeUrl(m.stream_icon) },
+        { url: streamUrl, title: m.name, subtitle: 'Film', isLive: false, mediaKey: 'movie:' + id, favKey: 'movie:' + id, resumeSec: 0, poster: safeUrl(m.stream_icon) }
+      ];
       el.innerHTML = `
         <div class="detail-hero">
-          <img src="${esc(info.cover_big || m.stream_icon || '')}" onerror="this.style.display='none'" />
+          <img src="${esc(safeUrl(info.cover_big || m.stream_icon))}" onerror="this.style.display='none'" />
           <div style="flex:1;min-width:260px;display:flex;flex-direction:column;gap:12px;">
             <h1 style="font-family:'Sora',sans-serif;font-size:1.85rem;">${esc(info.name || m.name)}</h1>
             <div style="display:flex;gap:8px;flex-wrap:wrap;font-size:0.8rem;color:var(--gold-text);font-weight:700;">
@@ -1556,9 +1707,9 @@
             <p style="line-height:1.6;color:var(--text-secondary);font-size:0.92rem;">${esc(info.plot || info.description || 'Aucun synopsis disponible.')}</p>
             ${info.cast ? `<div style="font-size:0.8rem;color:var(--text-secondary);"><strong>Casting :</strong> ${esc(info.cast)}</div>` : ''}
             <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;">
-              ${saved && saved.positionMs > 10000 ? `<button class="btn btn-gold" onclick="startPlayback({url:'${esc(streamUrl)}',title:'${esc(m.name)}',subtitle:'Film',isLive:false,mediaKey:'movie:${esc(id)}',favKey:'movie:${esc(id)}',resumeSec:${Math.floor(saved.positionMs/1000)},poster:'${esc(m.stream_icon||'')}'})">▶ Reprendre à ${fmtTime(saved.positionMs/1000)}</button>` : ''}
-              <button class="btn ${saved?'':'btn-gold'}" onclick="startPlayback({url:'${esc(streamUrl)}',title:'${esc(m.name)}',subtitle:'Film',isLive:false,mediaKey:'movie:${esc(id)}',favKey:'movie:${esc(id)}',resumeSec:0,poster:'${esc(m.stream_icon||'')}'})">▶ Regarder</button>
-              <a class="btn" style="text-decoration:none;" target="_blank" href="${trailer}">🎬 Bande-annonce YouTube</a>
+              ${saved && saved.positionMs > 10000 ? `<button class="btn btn-gold" onclick="startPlayback(window._playActions[0])">▶ Reprendre à ${fmtTime(saved.positionMs/1000)}</button>` : ''}
+              <button class="btn ${saved?'':'btn-gold'}" onclick="startPlayback(window._playActions[1])">▶ Regarder</button>
+              <a class="btn" style="text-decoration:none;" target="_blank" rel="noopener noreferrer" href="${esc(safeUrl(trailer))}">🎬 Bande-annonce YouTube</a>
               <button class="btn" onclick="toggleFavKey('movie:${esc(id)}');openMovieDetail('${esc(id)}')">${favorites.has('movie:'+id)?'★ Dans mes favoris':'☆ Favori'}</button>
             </div>
           </div>
@@ -1581,12 +1732,12 @@
       const trailer = info.youtube_trailer ? `https://www.youtube.com/watch?v=${encodeURIComponent(info.youtube_trailer)}` : `https://www.youtube.com/results?search_query=${encodeURIComponent(s.name + ' trailer')}`;
       el.innerHTML = `
         <div class="detail-hero">
-          <img src="${esc(info.cover || s.cover || '')}" onerror="this.style.display='none'" />
+          <img src="${esc(safeUrl(info.cover || s.cover))}" onerror="this.style.display='none'" />
           <div style="flex:1;min-width:260px;display:flex;flex-direction:column;gap:10px;">
             <h1 style="font-family:'Sora',sans-serif;font-size:1.85rem;">${esc(info.name || s.name)}</h1>
             <p style="line-height:1.6;color:var(--text-secondary);font-size:0.92rem;">${esc(info.plot || s.plot || '')}</p>
             <div style="display:flex;gap:10px;flex-wrap:wrap;">
-              <a class="btn" style="text-decoration:none;" target="_blank" href="${trailer}">🎬 Bande-annonce YouTube</a>
+              <a class="btn" style="text-decoration:none;" target="_blank" rel="noopener noreferrer" href="${esc(safeUrl(trailer))}">🎬 Bande-annonce YouTube</a>
               <button class="btn" onclick="toggleFavKey('series:${esc(id)}');openSeriesDetail('${esc(id)}')">${favorites.has('series:'+id)?'★ Dans mes favoris':'☆ Favori'}</button>
             </div>
           </div>
@@ -1596,11 +1747,17 @@
       window._renderSeriesSeason = (sKey) => {
         document.getElementById('seasonBar').innerHTML = seasons.map(sk => `<button class="btn ${sk===sKey?'btn-gold':''}" onclick="window._renderSeriesSeason('${esc(sk)}')">Saison ${esc(sk)}</button>`).join('');
         const eps = epsObj[sKey] || [];
+        window._playActions = [];
         document.getElementById('episodesBox').innerHTML = eps.map(ep => {
           const ext = ep.container_extension || 'mp4';
           const url = `${base}/series/${encodeURIComponent(activeProfile.username)}/${encodeURIComponent(activeProfile.password)}/${ep.id}.${ext}`;
           const saved = watchHistory.find(w => w.key === `series:${id}:${ep.id}`);
-          return `<div class="ep-row" onclick="startPlayback({url:'${esc(url)}',title:'${esc(s.name)}',subtitle:'S${esc(sKey)} E${esc(ep.episode_num)} · ${esc(ep.title||'')}',isLive:false,mediaKey:'series:${esc(id)}:${esc(ep.id)}',favKey:'series:${esc(id)}',resumeSec:${saved?Math.floor(saved.positionMs/1000):0},poster:'${esc(s.cover||'')}'})">
+          const idx = window._playActions.push({
+            url, title: s.name, subtitle: `S${sKey} E${ep.episode_num} · ${ep.title || ''}`,
+            isLive: false, mediaKey: `series:${id}:${ep.id}`, favKey: `series:${id}`,
+            resumeSec: saved ? Math.floor(saved.positionMs / 1000) : 0, poster: safeUrl(s.cover)
+          }) - 1;
+          return `<div class="ep-row" onclick="startPlayback(window._playActions[${idx}])">
             <div><strong>S${esc(sKey)} E${esc(ep.episode_num)}</strong> — ${esc(ep.title || 'Épisode')}</div>
             <div style="color:var(--gold-text);font-weight:800;">${saved ? '▶ Reprendre ' + fmtTime(saved.positionMs/1000) : '▶ Lire'}</div>
           </div>`;
@@ -1745,7 +1902,7 @@
       box.innerHTML = `<div style="color:var(--gold-text);font-size:0.82rem;">Recherche de sous-titres (${lang.toUpperCase()})...</div>`;
       try {
         const base = IS_TAURI ? 'https://play.boxstream.stream' : '';
-        const res = await fetch(`${base}/player/api/subtitles?query=${encodeURIComponent(q)}&languages=${encodeURIComponent(lang)}`);
+        const res = await fetch(`${base}/player/api/subtitles/?query=${encodeURIComponent(q)}&languages=${encodeURIComponent(lang)}`);
         const data = await res.json();
         const items = data.subtitles || data.data || [];
         if (!items.length) { box.innerHTML = `<div style="color:var(--text-secondary);font-size:0.82rem;">Aucun sous-titre trouvé. Essayez un titre plus court.</div>`; return; }
@@ -1901,13 +2058,13 @@
     function saveProfilePin() {
       if (!activeProfile) return;
       activeProfile.parentalPin = document.getElementById('setPin').value.trim();
-      localStorage.setItem(LS.PROFILES, JSON.stringify(profiles));
+      persistProfilesSecure();
       alert('Code PIN enregistré.');
     }
 
     function openProfiles() {
       document.getElementById('profileBubbles').innerHTML = profiles.map(p => `
-        <div class="bubble ${p.id===activeProfileId?'active':''}" onclick="selectProfile('${p.id}')">
+        <div class="bubble ${p.id===activeProfileId?'active':''}" onclick="selectProfile('${esc(p.id)}')">
           <div class="bubble-circle">${esc((p.name||'BS').slice(0,2).toUpperCase())}</div>
           <div style="font-size:0.78rem;font-weight:700;overflow:hidden;text-overflow:ellipsis;max-width:100px;white-space:nowrap;">${esc(p.name)}</div>
         </div>`).join('') + `<div class="bubble" onclick="closeProfiles();showScreen('loginScreen')"><div class="bubble-circle">+</div><div style="font-size:0.78rem;font-weight:700;">Ajouter</div></div>`;
@@ -1970,18 +2127,26 @@
     }
     tickClock(); setInterval(tickClock, 15000);
 
-    // AUTO-LOGIN: Deep-link query params (?host=...&user=...&pass=...) OR saved active profile
-    (function boot() {
-      const params = new URLSearchParams(window.location.search);
-      const h = params.get('host') || params.get('hostUrl') || params.get('server');
-      const u = params.get('user') || params.get('username');
-      const p = params.get('pass') || params.get('password');
+    // AUTO-LOGIN: Prefer fragment (#host=...&user=...&pass=...) so credentials never hit server logs;
+    // keep ? fallback for legacy links and scrub URL immediately via history.replaceState.
+    (async function boot() {
+      await hydrateProfilesSecure();
+      const hashStr = (window.location.hash || '').replace(/^#/, '');
+      const hashParams = new URLSearchParams(hashStr);
+      const searchParams = new URLSearchParams(window.location.search);
+      const getParam = (k) => hashParams.get(k) || searchParams.get(k);
+      const h = getParam('host') || getParam('hostUrl') || getParam('server');
+      const u = getParam('user') || getParam('username');
+      const p = getParam('pass') || getParam('password');
+      if (h || u || p) {
+        try { window.history.replaceState({}, '', window.location.pathname); } catch {}
+      }
       if (h && u && p) {
         doLogin({ kind: 'xtream', server: decodeURIComponent(h), username: decodeURIComponent(u), password: decodeURIComponent(p) });
         return;
       }
       const saved = profiles.find(x => x.id === activeProfileId);
-      if (saved) saveProfilesAndEnter(saved);
+      if (saved && (saved.kind !== 'xtream' || saved.password)) saveProfilesAndEnter(saved);
     })();
   </script>
 </body>

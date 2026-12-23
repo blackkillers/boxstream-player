@@ -2,6 +2,83 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const MAX_FETCH_BYTES: usize = 25 * 1024 * 1024; // 25 MB cap
+
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || a >= 224
+}
+
+fn is_private_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_v4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => is_private_v6(v6),
+    }
+}
+
+async fn validate_external_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "URL invalide".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Seuls les protocoles HTTP et HTTPS sont autorisés.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Identifiants intégrés dans l'URL interdits.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Nom d'hôte manquant.".to_string())?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".localhost")
+    {
+        return Err("Hôte local ou interne interdit.".to_string());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_private_ip(ip) {
+            return Err("Adresse IP privée ou réservée interdite.".to_string());
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| "Impossible de résoudre le nom de domaine.".to_string())?;
+    let mut resolved = false;
+    for addr in addrs {
+        resolved = true;
+        if is_private_ip(addr.ip()) {
+            return Err("Résolution vers une adresse IP privée interdite.".to_string());
+        }
+    }
+    if !resolved {
+        return Err("Aucune adresse IP trouvée pour cet hôte.".to_string());
+    }
+    Ok(parsed)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ProbeResult {
@@ -36,29 +113,33 @@ async fn xtream_api(
     extra_params: Option<String>,
 ) -> Result<Value, String> {
     let base = clean_base(&server_url);
-    let mut url = format!(
-        "{}/player_api.php?username={}&password={}",
-        base,
-        username.trim(),
-        password.trim()
-    );
-    if let Some(a) = action {
-        if !a.is_empty() {
-            url.push_str(&format!("&action={}", a));
+    let mut parsed = validate_external_url(&format!("{}/player_api.php", base)).await?;
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.append_pair("username", username.trim());
+        qp.append_pair("password", password.trim());
+        if let Some(a) = action {
+            if !a.is_empty() {
+                qp.append_pair("action", a.trim());
+            }
         }
-    }
-    if let Some(c) = category_id {
-        if !c.is_empty() {
-            url.push_str(&format!("&category_id={}", c));
+        if let Some(c) = category_id {
+            if !c.is_empty() {
+                qp.append_pair("category_id", c.trim());
+            }
         }
-    }
-    if let Some(ep) = extra_params {
-        if !ep.is_empty() {
-            url.push_str(&format!("&{}", ep.trim_start_matches('&')));
+        if let Some(ep) = extra_params {
+            for pair in ep.trim_start_matches('&').split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if !k.is_empty() {
+                        qp.append_pair(k.trim(), v.trim());
+                    }
+                }
+            }
         }
     }
     let client = build_http()?;
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let resp = client.get(parsed).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
@@ -68,12 +149,20 @@ async fn xtream_api(
 
 #[tauri::command]
 async fn fetch_text(url: String) -> Result<String, String> {
+    let parsed = validate_external_url(&url).await?;
     let client = build_http()?;
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let mut resp = client.get(parsed).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    resp.text().await.map_err(|e| e.to_string())
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > MAX_FETCH_BYTES {
+            return Err("Réponse trop volumineuse (> 25 Mo).".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| "Encodage UTF-8 invalide.".to_string())
 }
 
 #[tauri::command]

@@ -143,7 +143,8 @@ fun BoxStreamAppRoot() {
     var showQrRemoteModal by remember { mutableStateOf(false) }
     var remoteSessionCode by remember {
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        mutableStateOf((1..6).map { chars.random() }.joinToString(""))
+        val rng = java.security.SecureRandom()
+        mutableStateOf((1..8).map { chars[rng.nextInt(chars.length)] }.joinToString(""))
     }
     var remoteSearchQuery by remember { mutableStateOf("") }
     var cloudSyncStatus by remember { mutableStateOf<String?>(null) }

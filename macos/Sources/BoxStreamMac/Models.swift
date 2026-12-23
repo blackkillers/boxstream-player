@@ -88,6 +88,30 @@ struct AppSettings: Codable {
     var lastSyncTimestamp: Double = 0
     var autoCheckOTA: Bool = true
     var powerSaveOnBattery: Bool = true           // Cuts blur/glow effects on MacBook battery
+    var ultimatePerfMode: Bool = false            // Auto-enabled for huge multi-country catalogs (>15k items)
+    var universalSyncCode: String = ""            // Optional server-agnostic sync code for multi-server Ultimate accounts
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        defaultLiveFormat = (try? c.decode(String.self, forKey: .defaultLiveFormat)) ?? "ts"
+        networkCachingMs = (try? c.decode(Int.self, forKey: .networkCachingMs)) ?? 1500
+        hardwareDecoding = (try? c.decode(Bool.self, forKey: .hardwareDecoding)) ?? true
+        defaultAspectRatio = (try? c.decode(String.self, forKey: .defaultAspectRatio)) ?? "FIT"
+        subtitleFontScale = (try? c.decode(Int.self, forKey: .subtitleFontScale)) ?? 100
+        parentalPin = (try? c.decode(String.self, forKey: .parentalPin)) ?? ""
+        hideAdultCategories = (try? c.decode(Bool.self, forKey: .hideAdultCategories)) ?? true
+        themeMode = (try? c.decode(AppThemeMode.self, forKey: .themeMode)) ?? .system
+        backgroundStyle = (try? c.decode(HomeBackgroundStyle.self, forKey: .backgroundStyle)) ?? .boxstreamGold
+        appLanguage = (try? c.decode(AppLanguageMode.self, forKey: .appLanguage)) ?? .system
+        syncIntervalDays = (try? c.decode(Int.self, forKey: .syncIntervalDays)) ?? 3
+        lastSyncTimestamp = (try? c.decode(Double.self, forKey: .lastSyncTimestamp)) ?? 0
+        autoCheckOTA = (try? c.decode(Bool.self, forKey: .autoCheckOTA)) ?? true
+        powerSaveOnBattery = (try? c.decode(Bool.self, forKey: .powerSaveOnBattery)) ?? true
+        ultimatePerfMode = (try? c.decode(Bool.self, forKey: .ultimatePerfMode)) ?? false
+        universalSyncCode = (try? c.decode(String.self, forKey: .universalSyncCode)) ?? ""
+    }
 }
 
 // MARK: - macOS OTA Update Manifest
